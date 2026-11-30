@@ -79,7 +79,6 @@ async function getSFMCAccessToken() {
 
   if (!response.ok) {
     const errText = await response.text();
-    console.error(`[SFMC Auth Error] HTTP ${response.status}: ${errText}`);
     throw new Error(`SFMC Auth Error (${response.status}): ${errText}`);
   }
 
@@ -90,12 +89,55 @@ async function getSFMCAccessToken() {
   };
 }
 
-async function fetchAllEvents(accessToken, soapEndpoint) {
-  const properties = [
+// Descubre dinámicamente los campos que realmente existen en la Data Extension
+async function getExistingDEFields(accessToken, soapEndpoint) {
+  const soapEnvelope = `<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+  <s:Header>
+    <a:Action s:mustUnderstand="1">Retrieve</a:Action>
+    <a:To s:mustUnderstand="1">${soapEndpoint}</a:To>
+    <fueloauth xmlns="http://exacttarget.com">${accessToken}</fueloauth>
+  </s:Header>
+  <s:Body>
+    <RetrieveRequestMsg xmlns="http://exacttarget.com/wsdl/partnerAPI">
+      <RetrieveRequest>
+        <ObjectType>DataExtensionField</ObjectType>
+        ${SFMC_MID ? `<Client><ClientID>${SFMC_MID}</ClientID></Client>` : ''}
+        <Properties>Name</Properties>
+        <Filter xsi:type="SimpleFilterPart" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <Property>DataExtension.CustomerKey</Property>
+          <SimpleOperator>equals</SimpleOperator>
+          <Value>${SFMC_DE_KEY}</Value>
+        </Filter>
+      </RetrieveRequest>
+    </RetrieveRequestMsg>
+  </s:Body>
+</s:Envelope>`;
+
+  const response = await fetch(soapEndpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': 'Retrieve' },
+    body: soapEnvelope
+  });
+
+  const xmlText = await response.text();
+  const nameMatches = [...xmlText.matchAll(/<Name>(.*?)<\/Name>/gi)].map(m => m[1]);
+  const desired = [
     'EventID', 'SubscriberKey', 'JobID', 'EventType', 'EventDate',
-    'CampaignName', 'EmailName', 'EmailSubject', 'EmailAddress',
-    'Domain', 'IsUnique', 'BounceCategory'
+    'CampaignName', 'EmailName', 'EmailAddress', 'Domain', 'IsUnique', 'BounceCategory'
   ];
+
+  if (nameMatches.length > 0) {
+    const existingLower = new Set(nameMatches.map(n => n.toLowerCase()));
+    const validProps = desired.filter(p => existingLower.has(p.toLowerCase()));
+    if (validProps.length > 0) return validProps;
+  }
+
+  return desired;
+}
+
+async function fetchAllEvents(accessToken, soapEndpoint) {
+  const properties = await getExistingDEFields(accessToken, soapEndpoint);
   const propsXml = properties.map(p => `<Properties>${p}</Properties>`).join('\n');
 
   let allRecords = [];
@@ -133,7 +175,6 @@ async function fetchAllEvents(accessToken, soapEndpoint) {
     const xmlText = await response.text();
 
     if (!response.ok) {
-      console.error(`[SFMC SOAP HTTP Error] Status ${response.status}: ${xmlText.slice(0, 500)}`);
       throw new Error(`SFMC SOAP HTTP Error (${response.status}): ${xmlText.slice(0, 300)}`);
     }
 
@@ -141,10 +182,7 @@ async function fetchAllEvents(accessToken, soapEndpoint) {
     const overallStatus = statusMatch ? statusMatch[1] : 'Unknown';
 
     if (overallStatus !== 'OK' && overallStatus !== 'MoreDataAvailable') {
-      const faultMatch = xmlText.match(/<faultstring>(.*?)<\/faultstring>/);
-      const detailMsg = faultMatch ? faultMatch[1] : xmlText.slice(0, 400);
-      console.error(`[SFMC SOAP Error] Status=${overallStatus} | DE_KEY=${SFMC_DE_KEY} | MID=${SFMC_MID || 'default'} | Detail=${detailMsg}`);
-      throw new Error(`SFMC SOAP Retrieve Error: OverallStatus="${overallStatus}" (DE_KEY="${SFMC_DE_KEY}", MID="${SFMC_MID || 'default'}"). Detalle: ${detailMsg}`);
+      throw new Error(`SFMC SOAP Retrieve Error: OverallStatus="${overallStatus}" (DE_KEY="${SFMC_DE_KEY}", MID="${SFMC_MID || 'default'}")`);
     }
 
     const reqIdMatch = xmlText.match(/<RequestID>(.*?)<\/RequestID>/);
@@ -158,15 +196,14 @@ async function fetchAllEvents(accessToken, soapEndpoint) {
         const m = resultXml.match(reg);
         record[prop] = m ? m[1] : '';
       }
+      if (!record.Domain && record.EmailAddress && record.EmailAddress.includes('@')) {
+        record.Domain = record.EmailAddress.split('@')[1].toLowerCase();
+      }
       allRecords.push(record);
     }
 
     console.log(`[SFMC SOAP Page ${pageCount}] Status=${overallStatus} | Filas acumuladas=${allRecords.length}`);
   } while (continueRequestId);
-
-  if (allRecords.length === 0) {
-    console.warn(`[SFMC Warning] La consulta devolvió 0 filas para DE_KEY="${SFMC_DE_KEY}" y MID="${SFMC_MID || 'default'}". Verifica el External Key exacto y la Business Unit.`);
-  }
 
   return allRecords;
 }
@@ -221,7 +258,7 @@ app.post('*', async (req, res) => {
               type: "text",
               text: JSON.stringify({
                 status: "warning_empty_de",
-                message: `SFMC respondió OK pero devolvió 0 registros para la Data Extension con External Key "${SFMC_DE_KEY}" (MID: ${SFMC_MID || 'default'}). Revisa que SFMC_DE_KEY sea el External Key (GUID o clave exacta) de la Data Extension y no solo su nombre.`,
+                message: `SFMC respondió OK pero devolvió 0 registros para "${SFMC_DE_KEY}" (MID: ${SFMC_MID || 'default'}).`,
                 records_found: 0
               })
             }]
@@ -247,7 +284,7 @@ app.post('*', async (req, res) => {
           if (e.EventType === 'Sent') { byCamp[k].Sent++; byLeadType[lt].Sent++; }
           if (e.EventType === 'Open') {
             byCamp[k].TotalOpens++; byLeadType[lt].Opens++;
-            if (e.IsUnique === 'True' || e.IsUnique === 'true') byCamp[k].UniqueOpens++;
+            if (e.IsUnique === 'True' || e.IsUnique === 'true' || !e.IsUnique) byCamp[k].UniqueOpens++;
           }
           if (e.EventType === 'Click') { byCamp[k].Clicks++; byLeadType[lt].Clicks++; }
           if (e.EventType === 'Bounce') { byCamp[k].Bounces++; byLeadType[lt].Bounces++; }
@@ -275,7 +312,7 @@ app.post('*', async (req, res) => {
             };
           }
           const s = bySub[e.SubscriberKey];
-          s.Campaigns.add(e.CampaignName);
+          if (e.CampaignName) s.Campaigns.add(e.CampaignName);
           if (e.EventType === 'Sent') s.Sent++;
           if (e.EventType === 'Open') s.Opens++;
           if (e.EventType === 'Click') {
@@ -373,82 +410,6 @@ app.post('*', async (req, res) => {
           if (e.EventType === 'Sent') { bySub[e.SubscriberKey].Sent++; totalSent++; firstSend[pair] = true; }
           if (e.EventType === 'Open') {
             bySub[e.SubscriberKey].Opens++; firstOpen[pair] = true;
-            if (e.IsUnique === 'True' || e.IsUnique === 'true') totalUniqueOpens++;
+            if (e.IsUnique === 'True' || e.IsUnique === 'true' || !e.IsUnique) totalUniqueOpens++;
           }
-          if (e.EventType === 'Click') { bySub[e.SubscriberKey].Clicks++; totalClicks++; firstClick[pair] = true; }
-          if (e.EventType === 'Bounce') { bySub[e.SubscriberKey].Bounces++; totalBounces++; }
-        }
-
-        let opensWithoutSend = 0, clicksWithoutOpen = 0;
-        for (const pair of Object.keys(firstOpen)) if (!firstSend[pair]) opensWithoutSend++;
-        for (const pair of Object.keys(firstClick)) if (!firstOpen[pair]) clicksWithoutOpen++;
-
-        const subs = Object.values(bySub);
-        const duplicateEmails = Object.entries(emailsSeen).filter(([_, set]) => set.size > 1).length;
-        const topBombarded = [...subs].sort((a, b) => b.Sent - a.Sent).slice(0, args.top_n || 20);
-        const saturatedZeroOpen = subs.filter(s => s.Sent >= 8 && s.Opens === 0);
-        const hardBounced = subs.filter(s => s.Bounces >= 1);
-
-        payload = {
-          global_kpis: {
-            unique_contacts: subs.length,
-            avg_emails_per_contact: (totalSent / subs.length).toFixed(2),
-            unique_open_rate: ((totalUniqueOpens / totalSent) * 100).toFixed(1) + '%',
-            click_rate: ((totalClicks / totalSent) * 100).toFixed(1) + '%',
-            bounce_rate: ((totalBounces / totalSent) * 100).toFixed(1) + '%',
-            program_health_score_0_100: Math.max(0, Math.min(100, Math.round(70 + ((totalUniqueOpens / totalSent) * 30) - ((totalBounces / totalSent) * 150))))
-          },
-          quality_and_anomalies: {
-            duplicate_email_addresses: duplicateEmails,
-            opens_without_prior_send: opensWithoutSend,
-            clicks_without_prior_open: clicksWithoutOpen,
-            saturated_contacts_to_suppress: saturatedZeroOpen.length,
-            bounced_contacts_to_clean: hardBounced.length
-          },
-          top_20_bombarded: topBombarded
-        };
-      }
-
-      else if (toolName === 'query_edu_domain_analysis') {
-        const byDom = {};
-        for (const e of events) {
-          if (!byDom[e.Domain]) byDom[e.Domain] = { Domain: e.Domain, Sent: 0, Opens: 0, Clicks: 0, Bounces: 0 };
-          if (e.EventType === 'Sent') byDom[e.Domain].Sent++;
-          if (e.EventType === 'Open') byDom[e.Domain].Opens++;
-          if (e.EventType === 'Click') byDom[e.Domain].Clicks++;
-          if (e.EventType === 'Bounce') byDom[e.Domain].Bounces++;
-        }
-        const domains = Object.values(byDom).map(d => ({
-          ...d,
-          OpenRate: d.Sent ? ((d.Opens / d.Sent) * 100).toFixed(1) + '%' : '0%',
-          ClickRate: d.Sent ? ((d.Clicks / d.Sent) * 100).toFixed(1) + '%' : '0%',
-          BounceRate: d.Sent ? ((d.Bounces / d.Sent) * 100).toFixed(1) + '%' : '0%'
-        }));
-        payload = { domains };
-      }
-
-      return res.status(200).json({
-        jsonrpc: jsonrpc || "2.0", id: id || 1,
-        result: { content: [{ type: "text", text: JSON.stringify(payload) }] }
-      });
-    } catch (err) {
-      console.error(`[MCP Tool Error] ${toolName}:`, err.message);
-      return res.status(200).json({
-        jsonrpc: jsonrpc || "2.0", id: id || 1,
-        result: { content: [{ type: "text", text: JSON.stringify({ status: "error", message: err.message }) }], isError: true }
-      });
-    }
-  }
-
-  return res.status(200).json({ jsonrpc: "2.0", id: id || 1, result: { status: "ready" } });
-});
-
-app.get(['/sse', '/mcp/sse', '/messages', '/mcp/messages'], (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.status(200).send(`event: endpoint\ndata: /messages\n\n`);
-});
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => console.log(`New SFMC Education MCP Web Service listening on ${PORT} | DE_KEY=${SFMC_DE_KEY}`));
+          if (e.EventType === 'Click') { bySub[e.SubscriberKey].Clicks++; totalClicks++; firstClick[pair
