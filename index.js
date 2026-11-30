@@ -77,7 +77,12 @@ async function getSFMCAccessToken() {
     body: JSON.stringify(bodyData)
   });
 
-  if (!response.ok) throw new Error(`SFMC Auth Error (${response.status}): ${await response.text()}`);
+  if (!response.ok) {
+    const errText = await response.text();
+    console.error(`[SFMC Auth Error] HTTP ${response.status}: ${errText}`);
+    throw new Error(`SFMC Auth Error (${response.status}): ${errText}`);
+  }
+
   const data = await response.json();
   return {
     accessToken: data.access_token,
@@ -86,13 +91,19 @@ async function getSFMCAccessToken() {
 }
 
 async function fetchAllEvents(accessToken, soapEndpoint) {
-  const properties = ['EventID', 'SubscriberKey', 'JobID', 'EventType', 'EventDate', 'CampaignName', 'EmailName', 'EmailSubject', 'EmailAddress', 'Domain', 'IsUnique', 'BounceCategory'];
+  const properties = [
+    'EventID', 'SubscriberKey', 'JobID', 'EventType', 'EventDate',
+    'CampaignName', 'EmailName', 'EmailSubject', 'EmailAddress',
+    'Domain', 'IsUnique', 'BounceCategory'
+  ];
   const propsXml = properties.map(p => `<Properties>${p}</Properties>`).join('\n');
 
   let allRecords = [];
   let continueRequestId = null;
+  let pageCount = 0;
 
   do {
+    pageCount++;
     const requestInner = continueRequestId
       ? `<ContinueRequest>${continueRequestId}</ContinueRequest>`
       : `<ObjectType>DataExtensionObject[${SFMC_DE_KEY}]</ObjectType>
@@ -120,9 +131,24 @@ async function fetchAllEvents(accessToken, soapEndpoint) {
     });
 
     const xmlText = await response.text();
+
+    if (!response.ok) {
+      console.error(`[SFMC SOAP HTTP Error] Status ${response.status}: ${xmlText.slice(0, 500)}`);
+      throw new Error(`SFMC SOAP HTTP Error (${response.status}): ${xmlText.slice(0, 300)}`);
+    }
+
     const statusMatch = xmlText.match(/<OverallStatus>(.*?)<\/OverallStatus>/);
+    const overallStatus = statusMatch ? statusMatch[1] : 'Unknown';
+
+    if (overallStatus !== 'OK' && overallStatus !== 'MoreDataAvailable') {
+      const faultMatch = xmlText.match(/<faultstring>(.*?)<\/faultstring>/);
+      const detailMsg = faultMatch ? faultMatch[1] : xmlText.slice(0, 400);
+      console.error(`[SFMC SOAP Error] Status=${overallStatus} | DE_KEY=${SFMC_DE_KEY} | MID=${SFMC_MID || 'default'} | Detail=${detailMsg}`);
+      throw new Error(`SFMC SOAP Retrieve Error: OverallStatus="${overallStatus}" (DE_KEY="${SFMC_DE_KEY}", MID="${SFMC_MID || 'default'}"). Detalle: ${detailMsg}`);
+    }
+
     const reqIdMatch = xmlText.match(/<RequestID>(.*?)<\/RequestID>/);
-    continueRequestId = (statusMatch && statusMatch[1] === 'MoreDataAvailable' && reqIdMatch) ? reqIdMatch[1] : null;
+    continueRequestId = (overallStatus === 'MoreDataAvailable' && reqIdMatch) ? reqIdMatch[1] : null;
 
     const matches = xmlText.match(/<Results[\s\S]*?<\/Results>/g) || [];
     for (const resultXml of matches) {
@@ -134,7 +160,13 @@ async function fetchAllEvents(accessToken, soapEndpoint) {
       }
       allRecords.push(record);
     }
+
+    console.log(`[SFMC SOAP Page ${pageCount}] Status=${overallStatus} | Filas acumuladas=${allRecords.length}`);
   } while (continueRequestId);
+
+  if (allRecords.length === 0) {
+    console.warn(`[SFMC Warning] La consulta devolvió 0 filas para DE_KEY="${SFMC_DE_KEY}" y MID="${SFMC_MID || 'default'}". Verifica el External Key exacto y la Business Unit.`);
+  }
 
   return allRecords;
 }
@@ -151,7 +183,7 @@ function parseDateES(dateStr) {
 
 app.use((req, res, next) => {
   if (req.method === 'GET' && (req.path === '/' || req.path === '/health')) {
-    return res.status(200).json({ status: "ok", service: "sfmc-education-mcp" });
+    return res.status(200).json({ status: "ok", service: "sfmc-education-mcp", de_key: SFMC_DE_KEY });
   }
   const providedKey = req.headers['x-api-key'] || (req.headers['authorization'] ? req.headers['authorization'].replace('Bearer ', '') : null);
   if (providedKey && providedKey === VALID_API_KEY) return next();
@@ -175,19 +207,42 @@ app.post('*', async (req, res) => {
   if (method === 'tools/call') {
     const toolName = params?.name;
     const args = params?.arguments || {};
+    console.log(`[MCP Tool Call] Invocando ${toolName} con args:`, JSON.stringify(args));
 
     try {
       const { accessToken, soapEndpoint } = await getSFMCAccessToken();
       const events = await fetchAllEvents(accessToken, soapEndpoint);
+
+      if (events.length === 0) {
+        return res.status(200).json({
+          jsonrpc: jsonrpc || "2.0", id: id || 1,
+          result: {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                status: "warning_empty_de",
+                message: `SFMC respondió OK pero devolvió 0 registros para la Data Extension con External Key "${SFMC_DE_KEY}" (MID: ${SFMC_MID || 'default'}). Revisa que SFMC_DE_KEY sea el External Key (GUID o clave exacta) de la Data Extension y no solo su nombre.`,
+                records_found: 0
+              })
+            }]
+          }
+        });
+      }
+
       let payload = {};
 
       if (toolName === 'query_edu_campaign_performance') {
         const byCamp = {};
-        const byLeadType = { 'Lead (00Q)': { Sent: 0, Opens: 0, Clicks: 0, Bounces: 0 }, 'Contact (003)': { Sent: 0, Opens: 0, Clicks: 0, Bounces: 0 } };
+        const byLeadType = {
+          'Lead (00Q)': { Sent: 0, Opens: 0, Clicks: 0, Bounces: 0 },
+          'Contact (003)': { Sent: 0, Opens: 0, Clicks: 0, Bounces: 0 }
+        };
         for (const e of events) {
           if (args.campaign_filter && !e.CampaignName.includes(args.campaign_filter)) continue;
           const k = `${e.JobID}|${e.CampaignName}`;
-          if (!byCamp[k]) byCamp[k] = { JobID: e.JobID, CampaignName: e.CampaignName, EmailName: e.EmailName, Sent: 0, TotalOpens: 0, UniqueOpens: 0, Clicks: 0, Bounces: 0 };
+          if (!byCamp[k]) {
+            byCamp[k] = { JobID: e.JobID, CampaignName: e.CampaignName, EmailName: e.EmailName, Sent: 0, TotalOpens: 0, UniqueOpens: 0, Clicks: 0, Bounces: 0 };
+          }
           const lt = e.SubscriberKey.startsWith('00Q') ? 'Lead (00Q)' : 'Contact (003)';
           if (e.EventType === 'Sent') { byCamp[k].Sent++; byLeadType[lt].Sent++; }
           if (e.EventType === 'Open') {
@@ -377,6 +432,7 @@ app.post('*', async (req, res) => {
         result: { content: [{ type: "text", text: JSON.stringify(payload) }] }
       });
     } catch (err) {
+      console.error(`[MCP Tool Error] ${toolName}:`, err.message);
       return res.status(200).json({
         jsonrpc: jsonrpc || "2.0", id: id || 1,
         result: { content: [{ type: "text", text: JSON.stringify({ status: "error", message: err.message }) }], isError: true }
@@ -395,4 +451,4 @@ app.get(['/sse', '/mcp/sse', '/messages', '/mcp/messages'], (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => console.log(`New SFMC Education MCP Web Service listening on ${PORT}`));
+app.listen(PORT, '0.0.0.0', () => console.log(`New SFMC Education MCP Web Service listening on ${PORT} | DE_KEY=${SFMC_DE_KEY}`));
